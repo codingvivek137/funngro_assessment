@@ -1,9 +1,25 @@
-// Assessment example. See README.md for required models and assumptions.
 
-const mongoose = require("mongoose");
+const DAILY_LIMIT_PAISE = 200000; // ₹2,000
+
+function getISTDayKey(date = new Date()) {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).formatToParts(date);
+
+  const values = Object.fromEntries(
+    parts
+      .filter(part => part.type !== "literal")
+      .map(part => [part.type, part.value])
+  );
+
+  return `${values.year}-${values.month}-${values.day}`;
+}
 
 async function withdraw(req, res, next) {
-  const userId = req.user.id; // Never trust userId from the body.
+  const userId = req.user.id;
   const amountPaise = req.body.amountPaise;
   const idempotencyKey = req.get("Idempotency-Key");
 
@@ -13,14 +29,18 @@ async function withdraw(req, res, next) {
     });
   }
 
+  if (amountPaise > DAILY_LIMIT_PAISE) {
+    return res.status(400).json({
+      error: "Withdrawal cannot exceed the daily limit of ₹2,000"
+    });
+  }
+
   if (!idempotencyKey || idempotencyKey.length > 100) {
     return res.status(400).json({
       error: "A valid Idempotency-Key header is required"
     });
   }
 
-  // This example assumes the key is unique per user.
-  // The unique index is also required in the database.
   const existing = await Withdrawal.findOne({ userId, idempotencyKey });
 
   if (existing) {
@@ -33,6 +53,8 @@ async function withdraw(req, res, next) {
   const session = await mongoose.startSession();
   let withdrawal;
 
+  const dayKey = getISTDayKey();
+
   try {
     await session.withTransaction(async () => {
       const user = await User.findById(userId).session(session);
@@ -43,16 +65,56 @@ async function withdraw(req, res, next) {
         throw error;
       }
 
-      // This is the important money-safety operation:
-      // check the balance and deduct it in one atomic update.
       const wallet = await Wallet.findOneAndUpdate(
         {
           userId,
-          balancePaise: { $gte: amountPaise }
+          $expr: {
+            $and: [
+              {
+                $gte: ["$balancePaise", amountPaise]
+              },
+              {
+                $lte: [
+                  {
+                    $add: [
+                      {
+                        $cond: [
+                          { $eq: ["$dailyWithdrawalDayKey", dayKey] },
+                          { $ifNull: ["$dailyWithdrawalTotalPaise", 0] },
+                          0
+                        ]
+                      },
+                      amountPaise
+                    ]
+                  },
+                  DAILY_LIMIT_PAISE
+                ]
+              }
+            ]
+          }
         },
-        {
-          $inc: { balancePaise: -amountPaise }
-        },
+        [
+          {
+            $set: {
+              balancePaise: {
+                $subtract: ["$balancePaise", amountPaise]
+              },
+              dailyWithdrawalDayKey: dayKey,
+              dailyWithdrawalTotalPaise: {
+                $add: [
+                  {
+                    $cond: [
+                      { $eq: ["$dailyWithdrawalDayKey", dayKey] },
+                      { $ifNull: ["$dailyWithdrawalTotalPaise", 0] },
+                      0
+                    ]
+                  },
+                  amountPaise
+                ]
+              }
+            }
+          }
+        ],
         {
           new: true,
           session
@@ -60,7 +122,9 @@ async function withdraw(req, res, next) {
       );
 
       if (!wallet) {
-        const error = new Error("Insufficient balance");
+        const error = new Error(
+          "Insufficient balance or daily withdrawal limit exceeded"
+        );
         error.statusCode = 400;
         throw error;
       }
@@ -91,7 +155,6 @@ async function withdraw(req, res, next) {
         { session }
       );
 
-      // The worker will process this after the transaction commits.
       await Outbox.create(
         [{
           eventType: "PAYOUT_REQUESTED",
@@ -109,8 +172,6 @@ async function withdraw(req, res, next) {
       message: "Withdrawal request received"
     });
   } catch (error) {
-    // Two identical requests can arrive at almost the same time.
-    // The unique index decides which one is created.
     if (error.code === 11000) {
       const previous = await Withdrawal.findOne({
         userId,
